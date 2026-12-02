@@ -1,38 +1,74 @@
-/* eslint-disable no-unused-vars */
-
+/* eslint-disable react-hooks/set-state-in-effect */
 import { useState, useEffect } from "react";
 import { useOutletContext } from "react-router-dom";
 import { Activity, ShieldCheck, Zap, Thermometer, Box, Droplet, Wind, Battery } from "lucide-react";
-
-// Optimized Imports: Only 2 API calls now!
 import { telemetryAPI } from "../../services/telemetryAPI";
-import { logisticsAPI } from "../../services/logistics"; // adjust path if you renamed it to logisticsAPI.js
-
+import { logisticsAPI } from "../../services/logistics";
+import { animateOnScroll } from "../../scrollAnimation";
 import { StationOverview } from "./components/StationOverview";
 import { PillarCards } from "./components/PillarCards";
 import { TrendCharts } from "./components/TrendCharts";
 import Skeleton from "../../components/context/Skeleton";
 
+// Seed history generator for initial chart data
+const generateSeedHistory = (station) => {
+  const isMaitri = station === "Maitri";
+  const baseGen = isMaitri ? 255.0 : 220.0;
+  const baseLoad = isMaitri ? 245.5 : 160.0;
+  const baseQTemp = 19.5;
+  const baseLTemp = 19.0;
+  const baseSTemp = -5.0;
+  const baseFuel = isMaitri ? 76.5 : 83.3;
+
+  return Array.from({ length: 7 }).map((_, i) => {
+    const pastTime = new Date(Date.now() - (6 - i) * 30000);
+    return {
+      timestamp: pastTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      energy: {
+        power_distribution: {
+          total_generation_kw: baseGen + (Math.random() - 0.5) * 5,
+          total_load_kw: baseLoad + (Math.random() - 0.5) * 10
+        }
+      },
+      infra: {
+        modules: {
+          living_quarters: { thermal_management: { indoor_temperature_c: baseQTemp + (Math.random() - 0.5) * 0.5 } },
+          main_lab: { thermal_management: { indoor_temperature_c: baseLTemp + (Math.random() - 0.5) * 0.5 } },
+          storage_module: { thermal_management: { indoor_temperature_c: baseSTemp + (Math.random() - 0.5) * 0.2 } }
+        }
+      },
+      logistics: {
+        fuel_reserves: {
+          primary_tank: { current_level_percent: baseFuel + ((6 - i) * 0.05) },
+          reserve_status_percent: 100
+        }
+      }
+    };
+  });
+};
+
 export default function Dashboard() {
   const { activeStation = "Maitri" } = useOutletContext() || {};
-  
   const [dashboardData, setDashboardData] = useState(null);
+
+  // Initialize history with seed data for the active station
+  const [history, setHistory] = useState(() => generateSeedHistory(activeStation));
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
+  // Fetch telemetry and logistics data on mount and every 30 seconds
   useEffect(() => {
-    // 1. Initialize AbortController for network cancellation
     const abortController = new AbortController();
     const signal = abortController.signal;
 
-    // Added a parameter: isBackgroundRefresh
+    // Reset history and dashboard data when station changes
+    setHistory(generateSeedHistory(activeStation));
+    setDashboardData(null);
+
     const fetchAllData = async (isBackgroundRefresh = false) => {
-      // Only show skeleton loaders on the very first load
-      if (!isBackgroundRefresh) {
-        setLoading(true);
-      }
+      if (!isBackgroundRefresh) setLoading(true);
       setError(null);
-      
+
       try {
         const results = await Promise.allSettled([
           telemetryAPI.getLiveTelemetry(activeStation, { signal }),
@@ -44,80 +80,67 @@ export default function Dashboard() {
         const telemetryRes = results[0].status === 'fulfilled' ? results[0].value.data : null;
         const logRes = results[1].status === 'fulfilled' ? results[1].value.data : null;
 
-        if (!telemetryRes && !logRes) {
-          throw new Error("Critical Failure: All station systems are offline.");
-        }
+        if (!telemetryRes && !logRes) throw new Error("Critical Failure: All station systems are offline.");
 
-        setDashboardData({
+        const currentTimestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+        const currentSnapshot = {
           infra: telemetryRes?.infrastructure,
           energy: telemetryRes?.energy,
           env: telemetryRes?.environment,
-          logistics: logRes
+          logistics: logRes,
+          timestamp: currentTimestamp
+        };
+
+        setDashboardData(currentSnapshot);
+
+        // Append to true rolling history (cap at 7 points for a clean sliding window chart)
+        setHistory(prev => {
+          const updated = [...prev, currentSnapshot];
+          return updated.length > 7 ? updated.slice(updated.length - 7) : updated;
         });
 
       } catch (err) {
-        if (!signal.aborted && !isBackgroundRefresh) {
-          setError(err.message || "Failed to synchronize station telemetry.");
-        }
+        if (!signal.aborted && !isBackgroundRefresh) setError(err.message || "Failed to synchronize station telemetry.");
       } finally {
-        if (!signal.aborted) {
-          setLoading(false);
-        }
+        if (!signal.aborted) setLoading(false);
       }
     };
 
-    // 1. Fetch immediately on page load (shows skeletons)
     fetchAllData(false);
+    const intervalId = setInterval(() => fetchAllData(true), 30000); // 30s live polling
 
-    // 2. Set up the 30-second background loop (NO skeletons)
-    const intervalId = setInterval(() => {
-      fetchAllData(true);
-    }, 30000); // 30000 ms = 30 seconds
-
-    // 3. Cleanup function strictly clears the timer and aborts pending requests
-    return () => { 
+    return () => {
       clearInterval(intervalId);
-      abortController.abort(); 
+      abortController.abort();
     };
   }, [activeStation]);
 
-  // =========================================================================
-  // PERFECTLY STRUCTURED SKELETON LOADER
-  // =========================================================================
+  // Trigger scroll animations after data paints
+  useEffect(() => {
+    if (dashboardData && !loading) {
+      const timer = setTimeout(() => animateOnScroll(".scroll-box"), 50);
+      return () => clearTimeout(timer);
+    }
+  }, [dashboardData, loading]);
+
   if (loading) {
     return (
       <div className="min-h-screen bg-amber-50 dark:bg-slate-950 font-sans">
         <div className="mx-auto flex max-w-[1600px] flex-col gap-4 px-4 py-4 md:px-6 md:py-6 lg:gap-6">
-          
-          {/* 1. Station Overview Skeleton */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 lg:gap-6">
-            <div className="h-[530px] w-full">
-                <Skeleton className="h-full w-full rounded-xl" />
-            </div>
+            <div className="h-[530px] w-full"><Skeleton className="h-full w-full rounded-xl" /></div>
             <div className="flex flex-col gap-4 lg:gap-6">
               <div className="h-[250px] w-full"><Skeleton className="h-full w-full rounded-xl" /></div>
               <div className="h-[256px] w-full"><Skeleton className="h-full w-full rounded-xl" /></div>
             </div>
           </div>
-
-          {/* 2. Pillar Cards Skeleton */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4 lg:gap-6">
-            {[1, 2, 3, 4].map(i => (
-                <div key={i} className="h-[130px] w-full">
-                    <Skeleton className="h-full w-full rounded-xl" />
-                </div>
-            ))}
+            {[1, 2, 3, 4].map(i => <div key={i} className="h-[130px] w-full"><Skeleton className="h-full w-full rounded-xl" /></div>)}
           </div>
-
-          {/* 3. Trend Charts Skeleton */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3 lg:gap-6">
-            {[1, 2, 3].map(i => (
-                <div key={i} className="h-[300px] w-full">
-                    <Skeleton className="h-full w-full rounded-xl" />
-                </div>
-            ))}
+            {[1, 2, 3].map(i => <div key={i} className="h-[300px] w-full"><Skeleton className="h-full w-full rounded-xl" /></div>)}
           </div>
-
         </div>
       </div>
     );
@@ -129,9 +152,6 @@ export default function Dashboard() {
 
   const { infra, energy, env, logistics } = dashboardData;
 
-  // =========================================================================
-  // DYNAMIC HEALTH ENGINE
-  // =========================================================================
   const calculateStationHealth = () => {
     let infraScore = infra?.system_health_score ?? 100;
     let energyScore = energy?.system_health_score ?? 100;
@@ -150,7 +170,7 @@ export default function Dashboard() {
     const cEnergy = clamp(energyScore);
     const cEnv = clamp(envScore);
     const cLog = clamp(logScore);
-    
+
     const finalScore = Math.round((cInfra + cEnergy + cEnv + cLog) / 4);
 
     let trend = "stable";
@@ -169,19 +189,14 @@ export default function Dashboard() {
 
   const dynamicHealth = calculateStationHealth();
 
-  // =========================================================================
-  // DASHBOARD DATA AGGREGATION
-  // =========================================================================
   const allAlerts = [
     ...(infra?.alerts_local || []),
-    ...(energy?.interconnections?.critical_alert ? [{ severity: energy.interconnections.severity.toLowerCase(), message: energy.interconnections.alert_description }] : []),
+    ...(energy?.interconnections?.critical_alert && energy.interconnections.critical_alert !== "NONE" ? [{ severity: energy.interconnections.severity.toLowerCase(), message: energy.interconnections.alert_description }] : []),
     ...(env?.alerts_local || []),
     ...(logistics?.alerts_local || [])
   ];
 
   const isPowerDeficit = energy?.power_distribution?.net_power_deficit_kw < 0;
-  
-  // Helper to ensure numbers don't crash if undefined
   const formatMetric = (val) => Number(val || 0).toFixed(1);
 
   const pillars = [
@@ -193,7 +208,6 @@ export default function Dashboard() {
       link: "/infrastructure",
       metrics: [
         { label: "Integrity", value: `${formatMetric(infra?.structural_health?.structural_integrity_percent)}%`, icon: Activity },
-        // Snow load is in thousands, so we divide by 1000 then format to 1 decimal
         { label: "Snow Load", value: `${formatMetric((infra?.structural_health?.snow_load_on_roof_kg ?? 0) / 1000)}t`, icon: Box }
       ]
     },
@@ -226,56 +240,67 @@ export default function Dashboard() {
       icon: Box,
       link: "/logistics",
       metrics: [
-        // Days and Percentages usually look better as whole numbers, so we use toFixed(0) here
         { label: "Food", value: `${Number(logistics?.supplies?.food?.current_stock_days || 0).toFixed(0)} Days`, icon: Box },
         { label: "Fuel Res.", value: `${Number(logistics?.fuel_reserves?.reserve_status_percent || 0).toFixed(0)}%`, icon: Droplet }
       ]
     }
   ];
 
-  const powerSeries = Array.from({ length: 7 }).map((_, i) => ({
-    t: `-${(6 - i) * 4}h`,
-    generation: energy?.power_distribution?.total_generation_kw || 200,
-    load: energy?.power_distribution?.total_load_kw || 180
+  // Map the genuine rolling history state directly to the charts
+  const powerSeries = history.map(snap => ({
+    t: snap.timestamp,
+    generation: Number((snap.energy?.power_distribution?.total_generation_kw || 0).toFixed(1)),
+    load: Number((snap.energy?.power_distribution?.total_load_kw || 0).toFixed(1))
   }));
 
-  const tempSeries = Array.from({ length: 7 }).map((_, i) => ({
-    day: `Day ${i+1}`,
-    quarters: infra?.modules?.living_quarters?.thermal_management?.indoor_temperature_c || 20,
-    lab: infra?.modules?.main_lab?.thermal_management?.indoor_temperature_c || 19,
-    storage: infra?.modules?.storage_module?.thermal_management?.indoor_temperature_c || -5
+  const tempSeries = history.map(snap => ({
+    day: snap.timestamp,
+    quarters: Number((snap.infra?.modules?.living_quarters?.thermal_management?.indoor_temperature_c || 0).toFixed(1)),
+    lab: Number((snap.infra?.modules?.main_lab?.thermal_management?.indoor_temperature_c || 0).toFixed(1)),
+    storage: Number((snap.infra?.modules?.storage_module?.thermal_management?.indoor_temperature_c || 0).toFixed(1))
   }));
 
-  const fuelSeries = Array.from({ length: 7 }).map((_, i) => ({
-    t: `-${(6 - i) * 12}h`,
-    primary: logistics?.fuel_reserves?.reserve_status_percent || 80,
-    reserve: 100
+  const fuelSeries = history.map(snap => ({
+    t: snap.timestamp,
+    primary: Number((snap.logistics?.fuel_reserves?.primary_tank?.current_level_percent || 0).toFixed(1)),
+    reserve: Number((snap.logistics?.fuel_reserves?.reserve_status_percent || 0).toFixed(1))
   }));
 
   return (
     <div className="min-h-screen bg-amber-50 dark:bg-slate-950 text-slate-50 font-sans">
       <div className="mx-auto flex max-w-[1600px] flex-col gap-4 px-4 py-4 md:px-6 md:py-6 lg:gap-6">
-        
-        <StationOverview 
-          activeStation={activeStation} 
-          modules={Object.values(infra?.modules || {})}
-          health={dynamicHealth}
-          alerts={allAlerts}
-          environment={{
-            windDirection: env?.exterior_conditions?.wind?.wind_direction,
-            windSpeed: env?.exterior_conditions?.wind?.wind_speed_kmh,
-            outsideTemp: env?.exterior_conditions?.temperature?.outside_temperature_c
-          }}
-        />
-        
-        <PillarCards pillars={pillars} />
-        
-        <TrendCharts 
-          powerSeries={powerSeries} 
-          tempSeries={tempSeries} 
-          fuelSeries={fuelSeries} 
-        />
-        
+
+        <div className="scroll-box">
+          <StationOverview
+            activeStation={activeStation}
+            // FIX: Map entries to keep the key as an 'id' or 'name' so the 3D model knows what is what
+            modules={Object.entries(infra?.modules || {}).map(([key, value]) => ({
+              id: key,
+              ...value
+            }))}
+            health={dynamicHealth}
+            alerts={allAlerts}
+            environment={{
+              windDirection: env?.exterior_conditions?.wind?.wind_direction,
+              windSpeed: env?.exterior_conditions?.wind?.wind_speed_kmh,
+              outsideTemp: env?.exterior_conditions?.temperature?.outside_temperature_c
+            }}
+          />
+
+        </div>
+
+        <div className="scroll-box">
+          <PillarCards pillars={pillars} />
+        </div>
+
+        <div className="scroll-box">
+          <TrendCharts
+            powerSeries={powerSeries}
+            tempSeries={tempSeries}
+            fuelSeries={fuelSeries}
+          />
+        </div>
+
       </div>
     </div>
   );
